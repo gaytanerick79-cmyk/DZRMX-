@@ -3,9 +3,7 @@
 
 **© DAZRLABS 2026 · Licencia Apache 2.0**
 
-Toolkit de producción audiovisual y musical de DAZRLABS / LUNARAVER§•REC: del análisis de una pieza a un **paquete de lanzamiento verificable** (masters, metadatos, portada incrustada, QR, código de barras provisional, ficha PDF y hashes SHA-2/SHA-3), más un **pipeline de video stop-motion** y un **registro de obras** con la gobernanza laboratorio → canal oficial.
-
-Nació de una conversación de trabajo (ver [`docs/ANALISIS_CONVERSACION.md`](docs/ANALISIS_CONVERSACION.md)); cada regla del repo corresponde a un error medido o a una decisión del autor.
+Toolkit de producción audiovisual y musical de DAZRLABS / LUNARAVER§•REC: **paquete de lanzamiento verificable** (masters, metadatos, portada incrustada, QR, código de barras provisional, ficha PDF y hashes SHA-2/SHA-3), un **pipeline de video stop-motion** y un **registro de obras** con la gobernanza laboratorio → canal oficial.
 
 ## Qué incluye
 
