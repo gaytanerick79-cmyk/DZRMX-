@@ -1,0 +1,1058 @@
+#!/usr/bin/env bash
+# DZR · Sistema de Producción Audiovisual v2 — scaffold completo del proyecto modular.
+# Uso:  bash setup-dzr.sh && cd dzr-produccion && npm install && npm run setup && npm run dev
+# Tests: npm test · PWA offline: npm run build && npm run preview · Backend: npm run server
+set -euo pipefail
+mkdir -p dzr-produccion/{public/{vendor,icons},scripts,src/core,tests,server,data}
+cd dzr-produccion
+
+cat > package.json <<'EOF_PKG'
+{
+  "name": "dzr-produccion",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "DZR · Producción Audiovisual: módulos ES, IndexedDB, SHA-256 real, firma ECDSA, PWA offline, backend FFmpeg en cola.",
+  "license": "Apache-2.0",
+  "bin": { "dzr": "server/dzr.mjs" },
+  "scripts": {
+    "setup": "node scripts/vendor.mjs && node scripts/gen-icons.mjs",
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview --port 4173",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "server": "node server/index.mjs",
+    "dzr": "node server/dzr.mjs"
+  },
+  "devDependencies": { "vite": "^5.4.0", "vitest": "^2.1.0" }
+}
+EOF_PKG
+
+cat > vite.config.js <<'EOF_VITE'
+import { defineConfig } from 'vite';
+export default defineConfig({
+  base: './',
+  server: { port: 5173, host: '127.0.0.1' },
+  preview: { port: 4173, host: '127.0.0.1' },
+  build: { target: 'es2020', sourcemap: true },
+  test: { environment: 'node', include: ['tests/**/*.test.js'], testTimeout: 20000 }
+});
+EOF_VITE
+
+cat > .gitignore <<'EOF_GIT'
+node_modules/
+dist/
+server/out/
+server/uploads/
+server/queue.json
+server/.token
+data/registry.json
+data/sign-key.json
+public/vendor/
+public/icons/*.png
+EOF_GIT
+
+cat > README.md <<'EOF_README'
+# DZR · Producción Audiovisual v2
+Refactor modular: ES modules testeables (Vitest), IndexedDB, Web Crypto SHA-256 real,
+exportación firmada ECDSA P-256 (obras.json + MANIFEST.json), PWA offline, a11y AA e
+backend FFmpeg local con cola. `npm install && npm run setup && npm run dev`.
+Tests: `npm test`. Offline: `npm run build && npm run preview`. Backend: `npm run server`
+(token en server/.token) y CLI real `node server/dzr.mjs help`.
+Regla: --auth-documented exige evidencia verificable. Apache-2.0 solo cubre el código;
+las marcas DAZRLABS© / DZR y las obras quedan excluidas.
+EOF_README
+
+cat > public/manifest.webmanifest <<'EOF_MAN'
+{
+  "name": "DZR · Sistema de Producción Audiovisual",
+  "short_name": "DZR Prod",
+  "description": "Laboratorio → Canal oficial → Registro persistente. Hashes reales, firma, offline.",
+  "id": "dzr-produccion",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0e0b07",
+  "theme_color": "#0e0b07",
+  "lang": "es",
+  "icons": [
+    { "src": "icons/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}
+EOF_MAN
+
+cat > public/sw.js <<'EOF_SW'
+/* DZR Service Worker · offline primero · Apache-2.0 (código) */
+var VERSION = 'dzr-v2.0.0';
+var SHELL = ['./', './index.html', './manifest.webmanifest', './vendor/fonts.css', './vendor/qrcode.min.js', './icons/icon.svg', './icons/icon-192.png', './icons/icon-512.png', './icons/maskable-512.png'];
+self.addEventListener('install', function (e) {
+  e.waitUntil(caches.open(VERSION).then(function (c) {
+    return Promise.all(SHELL.map(function (u) { return c.add(u).catch(function () {}); }));
+  }).then(function () { return self.skipWaiting(); }));
+});
+self.addEventListener('activate', function (e) {
+  e.waitUntil(caches.keys().then(function (keys) {
+    return Promise.all(keys.filter(function (k) { return k !== VERSION; }).map(function (k) { return caches.delete(k); }));
+  }).then(function () { return self.clients.claim(); }));
+});
+self.addEventListener('fetch', function (e) {
+  var req = e.request;
+  if (req.method !== 'GET') return;
+  var url = new URL(req.url);
+  if (url.origin !== self.location.origin) return; // backend local: siempre red
+  if (req.mode === 'navigate') {
+    e.respondWith(fetch(req).then(function (res) {
+      var copy = res.clone();
+      caches.open(VERSION).then(function (c) { c.put('./index.html', copy); });
+      return res;
+    }).catch(function () { return caches.match('./index.html'); }));
+    return;
+  }
+  e.respondWith(caches.match(req).then(function (hit) {
+    var net = fetch(req).then(function (res) {
+      if (res && res.status === 200) { var copy = res.clone(); caches.open(VERSION).then(function (c) { c.put(req, copy); }); }
+      return res;
+    }).catch(function () { return hit; });
+    return hit || net;
+  }));
+});
+EOF_SW
+
+cat > scripts/vendor.mjs <<'EOF_VENDOR'
+// Vendoriza fuentes + QR para operar SIN CDN (PWA offline). Única vez con red.
+import { mkdir, writeFile } from 'node:fs/promises';
+const V = 'public/vendor';
+const FONTS = [['syne', 700], ['syne', 800], ['instrument-sans', 400], ['instrument-sans', 500], ['instrument-sans', 600], ['instrument-sans', 700], ['ibm-plex-mono', 400], ['ibm-plex-mono', 500], ['ibm-plex-mono', 600]];
+async function main() {
+  await mkdir(V, { recursive: true });
+  let css = '/* Fuentes locales · scripts/vendor.mjs */\n', ok = 0;
+  for (const [fam, w] of FONTS) {
+    const file = fam + '-' + w + '.woff2';
+    try {
+      const r = await fetch('https://cdn.jsdelivr.net/npm/@fontsource/' + fam + '@5/files/' + fam + '-latin-' + w + '-normal.woff2');
+      if (!r.ok) throw new Error(String(r.status));
+      await writeFile(V + '/' + file, Buffer.from(await r.arrayBuffer()));
+      css += "@font-face{font-family:'" + fam + "';font-style:normal;font-weight:" + w + ";font-display:swap;src:url('./" + file + "') format('woff2');}\n";
+      ok++;
+    } catch (e) { console.warn('[vendor] fuente no disponible (' + file + '): ' + e.message + ' · fuente del sistema'); }
+  }
+  try {
+    const r = await fetch('https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js');
+    if (!r.ok) throw new Error(String(r.status));
+    await writeFile(V + '/qrcode.min.js', Buffer.from(await r.arrayBuffer()));
+    ok++;
+  } catch (e) {
+    await writeFile(V + '/qrcode.min.js', '/* QR no disponible offline: la ficha omitirá el QR */');
+    console.warn('[vendor] QR no descargado: ' + e.message);
+  }
+  await writeFile(V + '/fonts.css', css);
+  console.log('[vendor] ' + ok + ' recursos locales en ' + V);
+}
+main().catch(function (e) { console.error('[vendor] fallo:', e); process.exitCode = 1; });
+EOF_VENDOR
+
+cat > scripts/gen-icons.mjs <<'EOF_ICONS'
+// Iconos PNG del brand (pixel-lab 2x2) sin dependencias.
+import { mkdir, writeFile } from 'node:fs/promises';
+import zlib from 'node:zlib';
+function crc32(buf) {
+  let c, t = [];
+  for (let n = 0; n < 256; n++) { c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; }
+  let crc = 0xffffffff;
+  for (const b of buf) crc = t[(crc ^ b) & 0xff] ^ (crc >>> 8);
+  return (crc ^ 0xffffffff) >>> 0;
+}
+function chunk(type, data) {
+  const len = Buffer.alloc(4); len.writeUInt32BE(data.length);
+  const td = Buffer.concat([Buffer.from(type), data]);
+  const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(td));
+  return Buffer.concat([len, td, crc]);
+}
+function png(size, maskable) {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(size, 0); ihdr.writeUInt32BE(size, 4); ihdr[8] = 8; ihdr[9] = 6;
+  const cols = [[255, 176, 46], [255, 122, 31], [255, 79, 158], [63, 198, 255]];
+  const pad = Math.round(size * (maskable ? 0.18 : 0.08)), gap = Math.round(size * 0.04);
+  const cell = Math.floor((size - pad * 2 - gap) / 2);
+  const raw = Buffer.alloc(size * (size * 4 + 1));
+  for (let y = 0; y < size; y++) {
+    const row = y * (size * 4 + 1);
+    for (let x = 0; x < size; x++) {
+      let r = 14, g = 11, b = 7;
+      const gx = x - pad, gy = y - pad;
+      if (gx >= 0 && gy >= 0 && gx < cell * 2 + gap && gy < cell * 2 + gap) {
+        const qi = (gx >= cell + gap ? 1 : 0) + (gy >= cell + gap ? 2 : 0);
+        if ((gx < cell || gx >= cell + gap) && (gy < cell || gy >= cell + gap)) { const c = cols[qi]; r = c[0]; g = c[1]; b = c[2]; }
+      }
+      const o = row + 1 + x * 4; raw[o] = r; raw[o + 1] = g; raw[o + 2] = b; raw[o + 3] = 255;
+    }
+  }
+  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
+}
+async function main() {
+  await mkdir('public/icons', { recursive: true });
+  await writeFile('public/icons/icon-192.png', png(192, false));
+  await writeFile('public/icons/icon-512.png', png(512, false));
+  await writeFile('public/icons/maskable-512.png', png(512, true));
+  await writeFile('public/icons/icon.svg', '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" fill="#0e0b07"/><rect x="3" y="3" width="8" height="8" fill="#ffb02e"/><rect x="13" y="3" width="8" height="8" fill="#ff7a1f"/><rect x="3" y="13" width="8" height="8" fill="#ff4f9e"/><rect x="13" y="13" width="8" height="8" fill="#3fc6ff"/></svg>');
+  console.log('[icons] PNG 192/512 + maskable + SVG generados');
+}
+main().catch(function (e) { console.error('[icons] fallo:', e); process.exitCode = 1; });
+EOF_ICONS
+
+cat > src/core/pure.js <<'EOF_PURE'
+// src/core/pure.js · Funciones puras y constantes compartidas (web + CLI + tests). Sin DOM.
+export var MESES = ['ene','feb','mar','abr','may','jun','jul','ago','sep','oct','nov','dic'];
+export var PIPE = [
+  { k: 'texto', n: 'Texto', d: 'Idea, guion y concepto de la pieza.' },
+  { k: 'sketchbook', n: 'Sketchbook', d: 'Bocetos y exploración visual del estilo.' },
+  { k: 'frames', n: 'Frames', d: 'Fotogramas individuales generados.' },
+  { k: 'composicion', n: 'Composición', d: 'Montaje stop-motion de la secuencia.' },
+  { k: 'verificacion', n: 'Verificación estilística', d: 'Coherencia de estilo contra el sketchbook.' },
+  { k: 'forense', n: 'Análisis forense', d: 'Validación de integridad y procedencia.' }
+];
+export var AUDIT = [
+  { k: 'eq', n: 'EQ de fase cero', d: 'Revisar pre-ringing y efectos transitorios' },
+  { k: 'sub', n: 'Subgrave mono', d: 'Definir frecuencia de cruce y tolerancia' },
+  { k: 'lim', n: 'Limitador lento', d: 'Medir reducción de ganancia y true peak' },
+  { k: 'masters', n: 'Dos masters', d: 'Comparar con sonoridad igualada' },
+  { k: 'ref', n: 'Balance por referencia', d: 'Documentar la procedencia de la referencia' }
+];
+export var PROFILES = ['rap', 'boom-bap', 'trap', 'phonk', 'ambient', 'cinematic'];
+export var AUTH_REQ = [
+  { k: 'productor', label: 'Identidad del productor' },
+  { k: 'url', label: 'URL del instrumental original' },
+  { k: 'evidencia', label: 'Evidencia de autorización (archivo o referencia)' },
+  { k: 'fecha', label: 'Fecha de autorización' },
+  { k: 'usos', label: 'Usos permitidos' },
+  { k: 'restricciones', label: 'Restricciones de monetización' },
+  { k: 'atribucion', label: 'Condiciones de atribución' },
+  { k: 'vigencia', label: 'Vigencia del acuerdo (vigente)' }
+];
+export var RULE_TXT = 'El indicador --auth-documented no avanza solo por activar la bandera: debe existir un documento o evidencia asociada y verificable.';
+export var LICENSE_TXT = [
+  'DZR · SISTEMA DE PRODUCCIÓN AUDIOVISUAL',
+  'Copyright 2026 DAZRLABS© Pixel Lab · DZR · DZRMX-',
+  'Licencia del código: Apache License 2.0 · http://www.apache.org/licenses/LICENSE-2.0',
+  'El software se distribuye "TAL CUAL", SIN GARANTÍAS NI CONDICIONES.',
+  '',
+  'NOTA DE MARCAS Y OBRAS: la licencia Apache NO concede derechos sobre las marcas',
+  'DAZRLABS© o DZR, nombres comerciales, ni sobre obras, composiciones, fonogramas,',
+  'masters, portadas o recursos visuales registrados. Los instrumentales de terceros',
+  'se rigen por su evidencia de autorización (usos, restricciones, atribución, vigencia).',
+  ''
+].join('\n');
+export var HELP = [
+  'bin/dzr v2 · DZR Producción Audiovisual · DAZRLABS© Pixel Lab',
+  '  release PIEZA.wav salida/ --work-id DZR-OBR-NNN --version-label TAG [--profile rap] [--stage lab|off] [--engine nav|local] [--auth-documented] [--save]',
+  '  add-work --title "…" --artist "DZR" [--profile rap] · add-version ID --type lab|off',
+  '  auth ID [--show|--documented|--revoke] · pipeline ID [--advance|--reset] · audit ID [--set eq:ok,…]',
+  '  list [--stage lab|off|rel] [--auth …] · show ID · describe ID [--save] · init [--force]',
+  '  backend · job ID · export [--save] · help · clear · ↑/↓ historial · Tab autocompleta',
+  '  Regla: --auth-documented exige evidencia verificable. LAB sin autorización no se lanza. Hashes SHA-256 reales.'
+].join('\n');
+export function esc(s) { return String(s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
+export function jesc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+export function pad(n, l) { var s = String(n); while (s.length < l) s = '0' + s; return s; }
+export function trunc(s, n) { s = String(s); return s.length > n ? s.slice(0, n - 1) + '…' : s; }
+export function truncMid(h) { h = String(h || ''); return h.length > 26 ? h.slice(0, 10) + '…' + h.slice(-8) : (h || '—'); }
+export function fmtDate(iso) { var d = new Date(iso); if (!iso || isNaN(d.getTime())) return '—'; return pad(d.getDate(), 2) + ' ' + MESES[d.getMonth()] + ' ' + d.getFullYear(); }
+export function fmtSize(b) { if (!b && b !== 0) return ''; return b >= 1048576 ? (b / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(b / 1024)) + ' KB'; }
+export function mulberry32(a) { return function () { a |= 0; a = a + 0x6D2B79F5 | 0; var t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+export function seedInt(s) { var h = 2166136261; s = String(s); for (var i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return h >>> 0; }
+export function nowStamps() {
+  var d = new Date(), off = -d.getTimezoneOffset(), sign = off >= 0 ? '+' : '-', ao = Math.abs(off);
+  var local = d.getFullYear() + '-' + pad(d.getMonth() + 1, 2) + '-' + pad(d.getDate(), 2) + 'T' + pad(d.getHours(), 2) + ':' + pad(d.getMinutes(), 2) + ':' + pad(d.getSeconds(), 2) + sign + pad(Math.floor(ao / 60), 2) + ':' + pad(ao % 60, 2);
+  var tz = 'local';
+  try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'local'; } catch (e) {}
+  return { utc: d.toISOString(), local: local, tz: tz, epoch: d.getTime() };
+}
+export function canonical(v) {
+  if (v === null || typeof v !== 'object') return JSON.stringify(v);
+  if (Array.isArray(v)) return '[' + v.map(canonical).join(',') + ']';
+  return '{' + Object.keys(v).sort().map(function (k) { return JSON.stringify(k) + ':' + canonical(v[k]); }).join(',') + '}';
+}
+export function tokenize(line) { var out = [], re = /"([^"]*)"|'([^']*)'|(\S+)/g, m; while ((m = re.exec(line))) { out.push(m[1] !== undefined ? m[1] : (m[2] !== undefined ? m[2] : m[3])); } return out; }
+export function parseArgs(tokens) {
+  var pos = [], flags = {}, i, t, k, n;
+  for (i = 0; i < tokens.length; i++) {
+    t = tokens[i];
+    if (t.indexOf('--') === 0) { k = t.slice(2); n = tokens[i + 1]; if (n !== undefined && n.indexOf('--') !== 0) { flags[k] = n; i++; } else flags[k] = true; }
+    else pos.push(t);
+  }
+  return { pos: pos, flags: flags };
+}
+export function normalizeType(s) { var t = String(s || '').toUpperCase(); if (t === 'LAB' || t === 'LABORATORIO') return 'LAB'; if (t === 'OFF' || t === 'OFFICIAL' || t === 'OFICIAL') return 'OFF'; return null; }
+export function emptyAuth() { return { productor: '', url: '', evidencia: null, evidenciaRef: '', fecha: '', usos: '', restricciones: '', atribucion: '', vigencia: 'pendiente', documented: false, verifiedAt: null }; }
+export function emptyPipeline() { return PIPE.map(function (p) { return { k: p.k, done: false, at: null }; }); }
+export function emptyAudit() { return { eq: 'pendiente', sub: 'pendiente', lim: 'pendiente', masters: 'pendiente', ref: 'pendiente' }; }
+export function authMissing(a) {
+  var miss = [];
+  AUTH_REQ.forEach(function (r) {
+    var ok;
+    if (r.k === 'evidencia') ok = !!(a.evidencia && a.evidencia.sha256) || !!String(a.evidenciaRef || '').trim();
+    else if (r.k === 'vigencia') ok = a.vigencia === 'vigente';
+    else ok = !!String(a[r.k] || '').trim();
+    if (!ok) miss.push(r);
+  });
+  return miss;
+}
+export function authFilled(a) { return !!(String(a.productor || '').trim() || String(a.url || '').trim() || a.evidencia || String(a.evidenciaRef || '').trim() || String(a.fecha || '').trim() || String(a.usos || '').trim() || String(a.restricciones || '').trim() || String(a.atribucion || '').trim() || a.vigencia === 'vigente' || a.vigencia === 'caducada'); }
+export function needsAuth(w) { return w.versions.some(function (v) { return v.type === 'LAB'; }); }
+export function authStatus(w) {
+  if (!needsAuth(w)) return 'na';
+  if (w.auth.documented && authMissing(w.auth).length === 0) return 'verificada';
+  return authFilled(w.auth) ? 'incompleta' : 'sin';
+}
+export function pipeDone(w) { var n = 0; for (var i = 0; i < w.pipeline.length; i++) { if (w.pipeline[i].done) n++; else break; } return n; }
+export function applyFilters(obras, f) {
+  var arr = obras.slice(), q = (f.q || '').trim().toLowerCase();
+  if (q) arr = arr.filter(function (w) { return (w.id + ' ' + w.title + ' ' + w.artist).toLowerCase().indexOf(q) >= 0; });
+  if (f.stage === 'lab') arr = arr.filter(function (w) { return w.versions.some(function (v) { return v.type === 'LAB'; }); });
+  else if (f.stage === 'off') arr = arr.filter(function (w) { return w.versions.some(function (v) { return v.type === 'OFF'; }); });
+  else if (f.stage === 'rel') arr = arr.filter(function (w) { return w.releases.length > 0; });
+  if (f.auth === 'verificada') arr = arr.filter(function (w) { return authStatus(w) === 'verificada'; });
+  else if (f.auth === 'pendiente') arr = arr.filter(function (w) { var s = authStatus(w); return s === 'sin' || s === 'incompleta'; });
+  else if (f.auth === 'na') arr = arr.filter(function (w) { return authStatus(w) === 'na'; });
+  if (f.pipe !== 'all' && f.pipe !== '' && f.pipe !== null && f.pipe !== undefined) arr = arr.filter(function (w) { return pipeDone(w) === Number(f.pipe); });
+  if (f.sort === 'id') arr.sort(function (a, b) { return a.id < b.id ? -1 : a.id > b.id ? 1 : 0; });
+  else if (f.sort === 'title') arr.sort(function (a, b) { return a.title.localeCompare(b.title, 'es'); });
+  else if (f.sort === 'versions') arr.sort(function (a, b) { return b.versions.length - a.versions.length; });
+  else if (f.sort === 'recent') arr.sort(function (a, b) { return a.updated < b.updated ? 1 : a.updated > b.updated ? -1 : 0; });
+  return arr;
+}
+export function jhl(obj) {
+  var s = jesc(JSON.stringify(obj, null, 2));
+  return s.replace(/("(?:\\.|[^"\\])*")(\s*:)?|\b(true|false|null)\b|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g, function (m, str, colon, bool, num) {
+    if (str) return colon ? '<span class="j-k">' + str + '</span>' + colon : '<span class="j-s">' + str + '</span>';
+    if (bool) return '<span class="j-b">' + bool + '</span>';
+    return '<span class="j-n">' + num + '</span>';
+  });
+}
+export function mdToHtml(md) {
+  var lines = jesc(md).split(/\r?\n/), html = '', i = 0, inCode = false, codeBuf = [], listBuf = [], para = [];
+  function inline(t) { return t.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>').replace(/`([^`]+)`/g, '<code>$1</code>'); }
+  function flushP() { if (para.length) { html += '<p>' + inline(para.join(' ')) + '</p>'; para = []; } }
+  function flushL() { if (listBuf.length) { html += '<ul>' + listBuf.join('') + '</ul>'; listBuf = []; } }
+  while (i < lines.length) {
+    var ln = lines[i];
+    if (/^```/.test(ln)) { if (inCode) { html += '<pre class="md-pre">' + codeBuf.join('\n') + '</pre>'; codeBuf = []; inCode = false; } else { flushP(); flushL(); inCode = true; } i++; continue; }
+    if (inCode) { codeBuf.push(ln); i++; continue; }
+    if (/^\s*$/.test(ln)) { flushP(); flushL(); i++; continue; }
+    if (/^\|/.test(ln)) {
+      flushP(); flushL(); var tbl = [];
+      while (i < lines.length && /^\|/.test(lines[i])) { tbl.push(lines[i]); i++; }
+      var rows = tbl.map(function (r) { return r.replace(/^\|/, '').replace(/\|$/, '').split('|').map(function (c) { return c.trim(); }); });
+      var h = '<div class="md-twrap"><table><thead><tr>' + rows[0].map(function (c) { return '<th>' + inline(c) + '</th>'; }).join('') + '</tr></thead><tbody>';
+      var body = (rows.length > 1 && /^[\s:\-|]+$/.test(tbl[1])) ? rows.slice(2) : rows.slice(1);
+      h += body.map(function (r) { return '<tr>' + r.map(function (c) { return '<td>' + inline(c) + '</td>'; }).join('') + '</tr>'; }).join('');
+      html += h + '</tbody></table></div>'; continue;
+    }
+    var hm = ln.match(/^(#{1,4})\s+(.*)$/);
+    if (hm) { flushP(); flushL(); var lv = hm[1].length; html += '<h' + lv + '>' + inline(hm[2]) + '</h' + lv + '>'; i++; continue; }
+    if (/^---+\s*$/.test(ln)) { flushP(); flushL(); html += '<hr>'; i++; continue; }
+    var lm = ln.match(/^-\s+\[(x| )\]\s+(.*)$/i);
+    if (lm) { flushP(); var done = lm[1].toLowerCase() === 'x'; listBuf.push('<li class="' + (done ? 'done' : 'todo') + '">' + (done ? '✓' : '○') + ' ' + inline(lm[2]) + '</li>'); i++; continue; }
+    var l2 = ln.match(/^-\s+(.*)$/);
+    if (l2) { flushP(); listBuf.push('<li>' + inline(l2[1]) + '</li>'); i++; continue; }
+    para.push(ln); i++;
+  }
+  flushP(); flushL();
+  if (inCode && codeBuf.length) html += '<pre class="md-pre">' + codeBuf.join('\n') + '</pre>';
+  return html;
+}
+export function buildCli(w, d) {
+  var ver = null; w.versions.forEach(function (v) { if (v.tag === d.version) ver = v; });
+  var stage = ver ? (ver.type === 'LAB' ? 'lab' : 'off') : 'lab';
+  return 'python3 bin/dzr release ' + d.master + ' ' + d.salida + ' \\\n  --title "' + w.title + '" \\\n  --artist "' + w.artist + '" \\\n  --profile ' + d.profile + ' \\\n  --stage ' + stage + ' \\\n  --work-id ' + w.id + ' \\\n  --version-label ' + d.version;
+}
+export function workMarkdown(w) {
+  var st = authStatus(w), miss = authMissing(w.auth), a = w.auth;
+  var vers = w.versions.map(function (v) { return '| ' + v.tag + ' | ' + (v.type === 'LAB' ? 'LABORATORIO' : 'OFICIAL') + ' | ' + v.beat + ' | ' + fmtDate(v.created) + ' |'; }).join('\n') || '| — | — | — | — |';
+  var pipe = w.pipeline.map(function (s, i) { return '- [' + (s.done ? 'x' : ' ') + '] ' + PIPE[i].n + (s.at ? ' · ' + fmtDate(s.at) : ''); }).join('\n');
+  var rels = w.releases.map(function (r) { return '| ' + r.id + ' | ' + r.version + ' | ' + r.stage + ' | ' + r.master + ' | `' + (r.hashes.archivo || '—') + '` |'; }).join('\n') || '| — | — | — | — | — |';
+  var aud = AUDIT.map(function (m) { return '| ' + m.n + ' | ' + m.d + ' | ' + w.audit[m.k] + ' |'; }).join('\n');
+  return '# ' + w.id + ' — ' + w.title + '\n\n**Artista:** ' + w.artist + ' · **Perfil:** ' + w.profile + '  \n**Ciclo:** LABORATORIO → PRODUCCIÓN OFICIAL → REGISTRO PERSISTENTE  \n**Autorización:** ' + st.toUpperCase() + (miss.length ? ' · faltan ' + miss.length + ' requisitos' : '') + '  \n**Creada:** ' + fmtDate(w.created) + ' · **Actualizada:** ' + fmtDate(w.updated) + '\n\n## Versiones\n\n| Versión | Etapa | Beat | Creada |\n| --- | --- | --- | --- |\n' + vers + '\n\n## Pipeline visual (' + pipeDone(w) + '/6)\n\n' + pipe + '\n\n## Registro de autorización\n\n- Productor: ' + (a.productor || '—') + '\n- URL del instrumental: ' + (a.url || '—') + '\n- Evidencia: ' + (a.evidencia ? a.evidencia.name + ' (SHA256 `' + a.evidencia.sha256 + '`)' : (a.evidenciaRef || '—')) + '\n- Fecha: ' + (a.fecha || '—') + '\n- Usos permitidos: ' + (a.usos || '—') + '\n- Restricciones de monetización: ' + (a.restricciones || '—') + '\n- Atribución: ' + (a.atribucion || '—') + '\n- Vigencia: ' + a.vigencia + '\n\n> ' + RULE_TXT + '\n\n## Releases (SHA-256 real)\n\n| Release | Versión | Etapa | Master | SHA256 archivo |\n| --- | --- | --- | --- | --- |\n' + rels + '\n\n## Auditoría técnica\n\n| Función | Observación | Estado |\n| --- | --- | --- |\n' + aud + '\n\n---\n\n*La licencia Apache no concede derechos sobre las marcas DAZRLABS© o DZR. LAB no monetiza; OFF sujeto a derechos y licencias documentados.*\n';
+}
+export function seedState() {
+  function V(tag, type, created) { return { tag: tag, type: type, beat: type === 'LAB' ? 'terceros' : 'propio', created: created }; }
+  function P(n, base) { var s = emptyPipeline(); for (var i = 0; i < n && i < 6; i++) { s[i].done = true; s[i].at = new Date(Date.parse(base) + i * 172800000).toISOString(); } return s; }
+  function A(prod, url, ev, fecha, usos, restr, atrib, at) { var a = emptyAuth(); a.productor = prod; a.url = url; a.evidenciaRef = ev; a.fecha = fecha; a.usos = usos; a.restricciones = restr; a.atribucion = atrib; a.vigencia = 'vigente'; a.documented = true; a.verifiedAt = at; return a; }
+  var obras = [
+    { id: 'DZR-OBR-001', title: 'Neón de Barrio (Cyberpsy Main)', artist: 'DZR', profile: 'rap', created: '2026-10-05T10:00:00Z', updated: '2026-11-28T18:20:00Z', versions: [V('LAB-v01', 'LAB', '2026-10-05T10:00:00Z'), V('LAB-v02', 'LAB', '2026-10-19T16:00:00Z'), V('OFF-v01', 'OFF', '2026-11-20T12:00:00Z')], pipeline: P(6, '2026-10-08T10:00:00Z'), auth: A('KBEATZ MX', 'https://kbeatz.mx/instrumental/neon-de-barrio', 'AUTH-2026-114_contrato.pdf', '2026-10-12', 'Sincronización audiovisual y publicación en canal oficial', 'Sin monetización en LAB · Content ID prohibido', 'Crédito visible: prod. KBEATZ MX', '2026-10-12T18:00:00Z'), audit: { eq: 'ok', sub: 'ok', lim: 'revision', masters: 'ok', ref: 'ok' }, releases: [] },
+    { id: 'DZR-OBR-002', title: 'Sketchbook en Lluvia', artist: 'DZR', profile: 'ambient', created: '2026-11-03T09:00:00Z', updated: '2026-12-08T11:00:00Z', versions: [V('LAB-v01', 'LAB', '2026-11-03T09:00:00Z')], pipeline: P(3, '2026-11-05T09:00:00Z'), auth: emptyAuth(), audit: emptyAudit(), releases: [] },
+    { id: 'DZR-OBR-003', title: 'Fotograma 24 (Stop-Motion Cut)', artist: 'DZR', profile: 'boom-bap', created: '2026-10-22T14:00:00Z', updated: '2026-12-12T10:30:00Z', versions: [V('LAB-v01', 'LAB', '2026-10-22T14:00:00Z'), V('LAB-v02', 'LAB', '2026-11-10T17:00:00Z')], pipeline: P(5, '2026-10-25T14:00:00Z'), auth: A('Marco Cuts', 'https://marcocuts.example/fotograma24-inst', 'AUTH-2026-131_email_firmado.pdf', '2026-10-28', 'Uso audiovisual experimental y laboratorio', 'Monetización solo en OFF con acuerdo adicional', 'Atribución en descripción: Marco Cuts', '2026-10-28T12:00:00Z'), audit: { eq: 'ok', sub: 'revision', lim: 'pendiente', masters: 'revision', ref: 'ok' }, releases: [] },
+    { id: 'DZR-OBR-004', title: 'Cinta Madre (Beat Propio)', artist: 'DZR', profile: 'trap', created: '2026-11-14T12:00:00Z', updated: '2026-12-15T20:00:00Z', versions: [V('OFF-v01', 'OFF', '2026-12-01T12:00:00Z')], pipeline: P(6, '2026-11-16T12:00:00Z'), auth: emptyAuth(), audit: { eq: 'ok', sub: 'ok', lim: 'ok', masters: 'ok', ref: 'ok' }, releases: [] },
+    { id: 'DZR-OBR-005', title: 'Grano y Ceniza (Phonk Lab)', artist: 'DZR', profile: 'phonk', created: '2026-12-02T08:00:00Z', updated: '2026-12-04T09:00:00Z', versions: [V('LAB-v01', 'LAB', '2026-12-02T08:00:00Z')], pipeline: P(1, '2026-12-03T08:00:00Z'), auth: emptyAuth(), audit: emptyAudit(), releases: [] },
+    { id: 'DZR-OBR-006', title: 'Manifiesto Vivo (Cierre)', artist: 'DZR', profile: 'cinematic', created: '2026-10-30T15:00:00Z', updated: '2026-12-17T19:45:00Z', versions: [V('LAB-v01', 'LAB', '2026-10-30T15:00:00Z'), V('LAB-v02', 'LAB', '2026-11-12T15:00:00Z'), V('OFF-v01', 'OFF', '2026-12-05T15:00:00Z'), V('OFF-v02', 'OFF', '2026-12-17T15:00:00Z')], pipeline: P(6, '2026-11-02T15:00:00Z'), auth: A('Estudio Bruma', 'https://estudiobruma.example/manifiesto-inst', 'AUTH-2026-102_licencia.pdf', '2026-11-01', 'Audiovisual completo, canal oficial y festivales', 'LAB sin monetizar · OFF según acuerdo marco', 'Crédito: instrumental Estudio Bruma', '2026-11-01T10:00:00Z'), audit: { eq: 'ok', sub: 'ok', lim: 'ok', masters: 'revision', ref: 'ok' }, releases: [] }
+  ];
+  obras[1].auth.productor = 'Lluvia Tapes';
+  obras[1].auth.url = 'https://lluviatapes.bandcamp.com/instrumental/sketchbook';
+  return { schema: 'dzr-produccion/2', seqWork: 7, seqRel: 1, seeded: false, obras: obras, views: [] };
+}
+EOF_PURE
+
+cat > src/core/audio.js <<'EOF_AUDIO'
+// src/core/audio.js · Síntesis PCM determinista + WAV 16-bit. Puro (web y Node).
+import { mulberry32, seedInt } from './pure.js';
+var BPM = { rap: 92, 'boom-bap': 88, trap: 140, phonk: 132, ambient: 70, cinematic: 80 };
+var ROOT = { rap: 55, 'boom-bap': 49, trap: 43.65, phonk: 51.9, ambient: 65.4, cinematic: 49 };
+export function synthSpec(profile, seedStr) { return { sampleRate: 22050, seconds: 2.4, profile: BPM[profile] ? profile : 'rap', seed: String(seedStr || 'dzr') }; }
+export function synthPCM(spec) {
+  var sr = spec.sampleRate, n = Math.floor(sr * spec.seconds), out = new Float32Array(n);
+  var rnd = mulberry32(seedInt(spec.seed + '|' + spec.profile));
+  var bpm = BPM[spec.profile], beat = 60 / bpm, root = ROOT[spec.profile];
+  var steps = [0, 3, 5, 7, 10, 7, 5, 3];
+  var pad = spec.profile === 'ambient' || spec.profile === 'cinematic';
+  var lp = 0, i, t, s;
+  for (i = 0; i < n; i++) {
+    t = i / sr; s = 0;
+    var bi = Math.floor(t / beat), bt = t - bi * beat;
+    if (!pad || bi % 2 === 0) { var kf = 55 * Math.pow(0.25, bt * 9) + 40; s += Math.sin(2 * Math.PI * kf * bt) * Math.exp(-bt * 14) * 0.9; }
+    var st = steps[bi % steps.length], bf = root * Math.pow(2, st / 12);
+    var gate = bt < beat * 0.8 ? 1 : 0, bass = 0;
+    for (var h = 1; h <= 4; h++) bass += Math.sin(2 * Math.PI * bf * h * t) / h;
+    s += bass * 0.28 * gate * (0.6 + 0.4 * Math.exp(-bt * 5));
+    var ht = t - (bi + 0.5) * beat;
+    if (ht >= 0 && ht < 0.06) s += (rnd() * 2 - 1) * Math.exp(-ht * 90) * 0.22;
+    if (pad) s += (Math.sin(2 * Math.PI * root * 2 * t) + Math.sin(2 * Math.PI * root * 3 * t) * 0.6) * 0.12 * (0.5 + 0.5 * Math.sin(2 * Math.PI * 0.2 * t));
+    lp += 0.32 * (s - lp);
+    out[i] = Math.tanh(lp * 1.4);
+  }
+  var peak = 0;
+  for (i = 0; i < n; i++) peak = Math.max(peak, Math.abs(out[i]));
+  var g = peak > 0 ? 0.891 / peak : 1;
+  for (i = 0; i < n; i++) out[i] *= g;
+  return out;
+}
+export function wavEncode(pcm, sampleRate) {
+  var n = pcm.length, buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+  function ws(o, s) { for (var i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); }
+  ws(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); ws(8, 'WAVE');
+  ws(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, sampleRate, true); v.setUint32(28, sampleRate * 2, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  ws(36, 'data'); v.setUint32(40, n * 2, true);
+  for (var i = 0; i < n; i++) { var x = Math.max(-1, Math.min(1, pcm[i])); v.setInt16(44 + i * 2, x < 0 ? x * 0x8000 : x * 0x7FFF, true); }
+  return buf;
+}
+EOF_AUDIO
+
+cat > src/core/crypto.js <<'EOF_CRYPTO'
+// src/core/crypto.js · Web Crypto real: SHA-256 ubicuo + firma ECDSA P-256 (navegador y Node 18+).
+import { canonical } from './pure.js';
+function subtle() {
+  var c = globalThis.crypto;
+  if (!c || !c.subtle) throw new Error('Web Crypto no disponible: abre la app en https o localhost (contexto seguro). No se generan hashes simulados.');
+  return c.subtle;
+}
+function bytesOf(data) {
+  if (typeof data === 'string') return new TextEncoder().encode(data);
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  throw new Error('Tipo de datos no soportado para hash');
+}
+export async function sha256(data) {
+  var d = await subtle().digest('SHA-256', bytesOf(data));
+  return Array.prototype.map.call(new Uint8Array(d), function (b) { return b.toString(16).padStart(2, '0'); }).join('');
+}
+export async function sha256Text(s) { return sha256(s); }
+export async function fileHash(file) { return sha256(await file.arrayBuffer()); }
+export async function pcmHash(f32, sampleRate) {
+  var head = new Float32Array([sampleRate, 1]);
+  var buf = new Uint8Array(head.byteLength + f32.byteLength);
+  buf.set(new Uint8Array(head.buffer), 0);
+  buf.set(new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength), head.byteLength);
+  return sha256(buf);
+}
+export function b64(bytes) { var u = bytesOf(bytes), s = ''; for (var i = 0; i < u.length; i++) s += String.fromCharCode(u[i]); return btoa(s); }
+export function unb64(str) { var s = atob(str), u = new Uint8Array(s.length); for (var i = 0; i < s.length; i++) u[i] = s.charCodeAt(i); return u; }
+export async function fingerprintKey(pubJwk) { return (await sha256(canonical(pubJwk))).slice(0, 16); }
+export async function genSignKey() {
+  var kp = await subtle().generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+  var priv = await subtle().exportKey('jwk', kp.privateKey);
+  var pub = await subtle().exportKey('jwk', kp.publicKey);
+  return { priv: priv, pub: pub, fingerprint: await fingerprintKey(pub) };
+}
+async function importPriv(jwk) { return subtle().importKey('jwk', jwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']); }
+async function importPub(jwk) { return subtle().importKey('jwk', { kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y, ext: true }, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']); }
+export async function signPayload(payloadObj, privJwk) {
+  var key = await importPriv(privJwk);
+  var sig = await subtle().sign({ name: 'ECDSA', hash: 'SHA-256' }, key, bytesOf(canonical(payloadObj)));
+  return b64(sig);
+}
+export async function verifyPayload(payloadObj, sigB64, pubJwk) {
+  try { var key = await importPub(pubJwk); return await subtle().verify({ name: 'ECDSA', hash: 'SHA-256' }, key, unb64(sigB64), bytesOf(canonical(payloadObj))); }
+  catch (e) { return false; }
+}
+EOF_CRYPTO
+
+cat > src/core/state.js <<'EOF_STATE'
+// src/core/state.js · Reducers puros + store con undo. Sin DOM.
+import { seedState, emptyAuth, emptyPipeline, emptyAudit, normalizeType, authMissing, needsAuth, pipeDone, RULE_TXT, PIPE, AUDIT, PROFILES, nowStamps, pad } from './pure.js';
+function clone(o) { return JSON.parse(JSON.stringify(o)); }
+function findWork(s, id) { for (var i = 0; i < s.obras.length; i++) if (s.obras[i].id === id) return s.obras[i]; return null; }
+function mustWork(s, id) { var w = findWork(s, id); if (!w) throw new Error('Obra no encontrada: ' + (id || '(sin ID)')); return w; }
+function touch(w, at) { w.updated = at; }
+export function reducer(prev, action) {
+  var s = clone(prev), r = null, at = action.at || nowStamps().utc, w, v, i;
+  switch (action.type) {
+    case 'init': s.obras = []; s.seqWork = 1; s.seqRel = 1; s.seeded = true; r = { ok: true }; break;
+    case 'add-work': {
+      var title = String(action.title || '').trim(), artist = String(action.artist || '').trim();
+      if (!title || !artist) throw new Error('Uso: add-work --title "Título" --artist "DZR"');
+      var profile = String(action.profile || 'rap').toLowerCase(); if (PROFILES.indexOf(profile) < 0) profile = 'rap';
+      var id = 'DZR-OBR-' + pad(s.seqWork, 3); s.seqWork++;
+      w = { id: id, title: title, artist: artist, profile: profile, created: at, updated: at, versions: [], pipeline: emptyPipeline(), auth: emptyAuth(), audit: emptyAudit(), releases: [] };
+      s.obras.unshift(w); r = w; break;
+    }
+    case 'add-version': {
+      w = mustWork(s, action.id);
+      var type = normalizeType(action.kind); if (!type) throw new Error('Tipo inválido: usa --type lab u off (OFICIAL)');
+      var n = w.versions.filter(function (x) { return x.type === type; }).length + 1;
+      v = { tag: (type === 'LAB' ? 'LAB' : 'OFF') + '-v' + pad(n, 2), type: type, beat: type === 'LAB' ? 'terceros' : 'propio', created: at };
+      w.versions.push(v); touch(w, at); r = v; break;
+    }
+    case 'auth-save': {
+      w = mustWork(s, action.id);
+      var keep = w.auth.documented; w.auth = clone(action.auth);
+      var miss = authMissing(w.auth);
+      if (keep && miss.length === 0) w.auth.documented = true; else { w.auth.documented = false; w.auth.verifiedAt = null; }
+      touch(w, at); r = { revoked: keep && miss.length > 0 }; break;
+    }
+    case 'auth-doc': {
+      w = mustWork(s, action.id);
+      if (action.flag) {
+        if (!needsAuth(w)) throw new Error('Esta obra no tiene versiones LAB (beat propio): no hay instrumental de terceros que autorizar.');
+        var rec = action.auth ? clone(action.auth) : clone(w.auth), m2 = authMissing(rec);
+        if (m2.length) throw new Error('BLOQUEADO · ' + RULE_TXT + ' Faltan: ' + m2.map(function (x) { return x.label; }).join(' · '));
+        rec.documented = true; rec.verifiedAt = at; w.auth = rec;
+      } else { if (action.auth) w.auth = clone(action.auth); w.auth.documented = false; w.auth.verifiedAt = null; }
+      touch(w, at); r = w; break;
+    }
+    case 'pipe-advance': {
+      w = mustWork(s, action.id);
+      var n2 = pipeDone(w); if (n2 >= 6) throw new Error('Pipeline completo (6/6): la obra ya pasó el análisis forense.');
+      w.pipeline[n2].done = true; w.pipeline[n2].at = at; touch(w, at); r = { n: PIPE[n2].n }; break;
+    }
+    case 'pipe-reset': w = mustWork(s, action.id); w.pipeline = emptyPipeline(); touch(w, at); r = w; break;
+    case 'audit-set': {
+      w = mustWork(s, action.id);
+      if (!AUDIT.some(function (m) { return m.k === action.k; })) throw new Error('Chequeo desconocido: ' + action.k + ' · usa eq|sub|lim|masters|ref');
+      if (['pendiente', 'revision', 'ok'].indexOf(action.v) < 0) throw new Error('Estado inválido: ' + action.v);
+      w.audit[action.k] = action.v; touch(w, at); r = w.audit; break;
+    }
+    case 'delete-works': {
+      var set = {}; action.ids.forEach(function (x) { set[x] = 1; });
+      var before = s.obras.length; s.obras = s.obras.filter(function (x) { return !set[x.id]; });
+      r = { n: before - s.obras.length }; break;
+    }
+    case 'delete-release': {
+      for (i = 0; i < s.obras.length; i++) {
+        w = s.obras[i]; var b2 = w.releases.length;
+        w.releases = w.releases.filter(function (x) { return x.id !== action.relId; });
+        if (w.releases.length !== b2) { touch(w, at); r = { workId: w.id }; break; }
+      }
+      if (!r) throw new Error('Release no encontrado: ' + action.relId); break;
+    }
+    case 'add-release': {
+      w = mustWork(s, action.workId);
+      var rel = clone(action.rel);
+      rel.id = rel.id || ('REL-' + pad(s.seqRel, 3)); s.seqRel++;
+      w.releases.unshift(rel); touch(w, at); r = rel; break;
+    }
+    case 'move': {
+      var idx = -1; for (i = 0; i < s.obras.length; i++) if (s.obras[i].id === action.id) idx = i;
+      var j = idx + action.dir;
+      if (idx < 0 || j < 0 || j >= s.obras.length) { r = { ok: false }; break; }
+      var tmp = s.obras[idx]; s.obras[idx] = s.obras[j]; s.obras[j] = tmp; r = { ok: true }; break;
+    }
+    case 'reorder': {
+      var from = -1; for (i = 0; i < s.obras.length; i++) if (s.obras[i].id === action.dragId) from = i;
+      if (from < 0) throw new Error('Obra no encontrada: ' + action.dragId);
+      var moved = s.obras.splice(from, 1)[0], to = -1;
+      for (i = 0; i < s.obras.length; i++) if (s.obras[i].id === action.targetId) to = i;
+      if (to < 0) to = s.obras.length; else if (!action.before) to++;
+      s.obras.splice(to, 0, moved); r = { pos: to + 1 }; break;
+    }
+    case 'import-replace': {
+      var d = action.data; s.obras = clone(d.obras);
+      s.seqWork = d.seqWork || (s.obras.length + 1); s.seqRel = d.seqRel || 1; s.seeded = true;
+      r = { n: s.obras.length }; break;
+    }
+    case 'import-merge': {
+      var map = {}; s.obras.forEach(function (x) { map[x.id] = x; });
+      var added = 0, updated = 0;
+      action.obras.forEach(function (x) { var cur = map[x.id]; if (!cur) { s.obras.push(clone(x)); added++; } else if (String(x.updated) > String(cur.updated)) { map[x.id] = clone(x); updated++; } });
+      s.obras = s.obras.map(function (x) { return map[x.id] || x; });
+      var maxW = s.seqWork, maxR = s.seqRel;
+      s.obras.forEach(function (x) { var nw = parseInt(x.id.slice(8), 10) + 1; if (nw > maxW) maxW = nw; x.releases.forEach(function (rr) { var nr = parseInt(rr.id.slice(4), 10) + 1; if (nr > maxR) maxR = nr; }); });
+      s.seqWork = maxW; s.seqRel = maxR; s.seeded = true; r = { added: added, updated: updated }; break;
+    }
+    case 'view-save': { var vv = { id: 'v' + Date.now(), name: action.name, f: action.f }; s.views.push(vv); r = vv; break; }
+    case 'view-delete': s.views = s.views.filter(function (x) { return x.id !== action.vid; }); r = { ok: true }; break;
+    case 'meta-seeded': s.seeded = true; r = { ok: true }; break;
+    default: throw new Error('Acción desconocida: ' + action.type);
+  }
+  return { state: s, result: r };
+}
+export function createStore(opts) {
+  var state = clone(opts.initial || seedState()), persist = opts.persist || function () {}, subs = [], history = [], CAP = 25;
+  function emit(result, action) { subs.forEach(function (fn) { fn(state, result, action); }); }
+  return {
+    get: function () { return state; },
+    subscribe: function (fn) { subs.push(fn); return function () { subs = subs.filter(function (x) { return x !== fn; }); }; },
+    dispatch: function (action) { var snap = clone(state), out = reducer(state, action); history.push(snap); if (history.length > CAP) history.shift(); state = out.state; persist(state); emit(out.result, action); return out.result; },
+    canUndo: function () { return history.length > 0; },
+    undo: function () { if (!history.length) return null; state = history.pop(); persist(state); emit({ undone: true }, { type: 'undo' }); return state; }
+  };
+}
+EOF_STATE
+
+cat > src/core/db.js <<'EOF_DB'
+// src/core/db.js · IndexedDB (kv) con fallback localStorage + migración v1.
+var DB_NAME = 'dzr-produccion', DB_VER = 1, mem = {}, dbp = null;
+function openDb() {
+  if (dbp) return dbp;
+  dbp = new Promise(function (resolve) {
+    if (!globalThis.indexedDB) { resolve(null); return; }
+    try {
+      var req = indexedDB.open(DB_NAME, DB_VER);
+      req.onupgradeneeded = function () { req.result.createObjectStore('kv'); };
+      req.onsuccess = function () { resolve(req.result); };
+      req.onerror = function () { resolve(null); };
+      req.onblocked = function () { resolve(null); };
+    } catch (e) { resolve(null); }
+  });
+  return dbp;
+}
+export async function kvGet(key) {
+  var db = await openDb();
+  if (db) return new Promise(function (resolve) {
+    try {
+      var tx = db.transaction('kv', 'readonly').objectStore('kv').get(key);
+      tx.onsuccess = function () { resolve(tx.result === undefined ? null : tx.result); };
+      tx.onerror = function () { resolve(null); };
+    } catch (e) { resolve(null); }
+  });
+  if (key in mem) return mem[key];
+  try { var raw = localStorage.getItem('dzr:' + key); return raw ? JSON.parse(raw) : null; } catch (e) { return null; }
+}
+export async function kvSet(key, val) {
+  var db = await openDb();
+  if (db) return new Promise(function (resolve) {
+    try {
+      var tx = db.transaction('kv', 'readwrite').objectStore('kv').put(val, key);
+      tx.onsuccess = function () { resolve(true); };
+      tx.onerror = function () { resolve(false); };
+    } catch (e) { resolve(false); }
+  });
+  mem[key] = val;
+  try { localStorage.setItem('dzr:' + key, JSON.stringify(val)); } catch (e) {}
+  return true;
+}
+function migrateV1(d) {
+  // v1 traía hashes demo: se descartan releases y la evidencia pasa a referencia textual.
+  var obras = (d.obras || []).map(function (w) {
+    var c = JSON.parse(JSON.stringify(w));
+    c.releases = [];
+    if (c.auth && c.auth.evidencia && c.auth.evidencia.name) {
+      c.auth.evidenciaRef = c.auth.evidencia.name + ' (migrado v1: re-adjuntar para sellar SHA-256 real)';
+      c.auth.evidencia = null;
+      if (c.auth.documented) { c.auth.documented = false; c.auth.verifiedAt = null; }
+    }
+    return c;
+  });
+  return { schema: 'dzr-produccion/2', seqWork: d.seqWork || obras.length + 1, seqRel: 1, seeded: false, obras: obras, views: Array.isArray(d.views) ? d.views : [] };
+}
+export async function loadRegistry() {
+  var cur = await kvGet('registry');
+  if (cur && cur.schema === 'dzr-produccion/2' && Array.isArray(cur.obras)) return cur;
+  try {
+    var v1 = localStorage.getItem('dzr_produccion_v1');
+    if (v1) { var m = migrateV1(JSON.parse(v1)); await kvSet('registry', m); return m; }
+    var v2 = localStorage.getItem('dzr:registry');
+    if (v2) { var p = JSON.parse(v2); if (p && p.schema === 'dzr-produccion/2') return p; }
+  } catch (e) {}
+  return null;
+}
+var saveT = null, pending = null;
+export function saveRegistry(state) {
+  pending = state;
+  if (saveT) clearTimeout(saveT);
+  saveT = setTimeout(async function () { var s = pending; pending = null; saveT = null; await kvSet('registry', s); }, 250);
+}
+export async function flushRegistry() {
+  if (saveT) { clearTimeout(saveT); saveT = null; }
+  if (pending) { var s = pending; pending = null; await kvSet('registry', s); }
+}
+EOF_DB
+
+cat > src/core/sync.js <<'EOF_SYNC'
+// src/core/sync.js · Exportación/importación firmada: obras.json + MANIFEST.json.
+import { canonical, nowStamps } from './pure.js';
+import { sha256Text, signPayload, verifyPayload, fingerprintKey } from './crypto.js';
+export var EXPORT_SCHEMA = 'dzr-export/2';
+function payloadOf(pkg) { return { schema: pkg.schema, generado: pkg.generado, obras: pkg.obras, manifest: pkg.manifest }; }
+export async function buildExport(state, key) {
+  var stamps = nowStamps();
+  var obrasDoc = { schema: 'dzr-obras/2', generado: stamps, seqWork: state.seqWork, seqRel: state.seqRel, total: state.obras.length, obras: state.obras };
+  var obrasText = JSON.stringify(obrasDoc, null, 2);
+  var versiones = 0, releases = 0;
+  state.obras.forEach(function (w) { versiones += w.versions.length; releases += w.releases.length; });
+  var manifest = { schema: 'dzr-manifest/2', generado: stamps, inventario: [{ archivo: 'obras.json', sha256: await sha256Text(canonical(obrasDoc)), bytes: new TextEncoder().encode(obrasText).length }], totales: { obras: state.obras.length, versiones: versiones, releases: releases }, clave: { huella: key.fingerprint, alg: 'ECDSA-P256-SHA256' } };
+  var payload = { schema: EXPORT_SCHEMA, generado: stamps, obras: obrasDoc, manifest: manifest };
+  var firma = { alg: 'ECDSA-P256-SHA256', clave: key.pub, huella: key.fingerprint, valor: await signPayload(payload, key.priv) };
+  var pkg = { schema: payload.schema, generado: payload.generado, obras: payload.obras, manifest: payload.manifest, firma: firma };
+  return { pkg: pkg, pkgText: JSON.stringify(pkg, null, 2), obrasText: obrasText, manifestText: JSON.stringify(manifest, null, 2) };
+}
+export async function verifyPackage(pkg, pin) {
+  if (!pkg || typeof pkg !== 'object') return { ok: false, error: 'Archivo vacío o no JSON' };
+  if (!pkg.firma) return { ok: false, unsigned: true, error: 'Paquete sin firma: requiere confirmación explícita' };
+  if (!pkg.obras || !Array.isArray(pkg.obras.obras)) return { ok: false, error: 'Estructura inválida: falta obras.obras[]' };
+  var ok = await verifyPayload(payloadOf(pkg), pkg.firma.valor, pkg.firma.clave);
+  var fp = await fingerprintKey(pkg.firma.clave);
+  return { ok: ok, fingerprint: fp, known: pin ? fp === pin : null, error: ok ? null : 'Firma inválida: el contenido fue alterado o la clave no corresponde' };
+}
+export function previewImport(pkg, state) {
+  var map = {}, added = 0, updated = 0, same = 0;
+  state.obras.forEach(function (w) { map[w.id] = w; });
+  (pkg.obras.obras || []).forEach(function (w) { var cur = map[w.id]; if (!cur) added++; else if (String(w.updated) > String(cur.updated)) updated++; else same++; });
+  return { added: added, updated: updated, same: same, total: (pkg.obras.obras || []).length };
+}
+export function wrapUnsigned(obrasDoc) { return { schema: EXPORT_SCHEMA, generado: nowStamps(), obras: obrasDoc, manifest: null, firma: null }; }
+EOF_SYNC
+
+cat > src/core/pipeline.js <<'EOF_PIPE'
+// src/core/pipeline.js · Motor de releases con criptografía real ubicua.
+import { nowStamps, canonical, PROFILES, authStatus, authMissing, RULE_TXT, pipeDone, esc, fmtSize, seedInt, mulberry32, LICENSE_TXT } from './pure.js';
+import { sha256, pcmHash } from './crypto.js';
+import { synthSpec, synthPCM, wavEncode } from './audio.js';
+export function defaultMasterName(w, tag) { return (w.id + '_' + (tag || 'v00') + '_master').toLowerCase().split('-').join('_') + '.wav'; }
+export function gateRelease(w, ver, authFlag) {
+  var stage = ver.type === 'LAB' ? 'lab' : 'off', st = authStatus(w);
+  if (authFlag && st !== 'verificada') { var miss = authMissing(w.auth); throw new Error('BLOQUEADO · ' + RULE_TXT + (st === 'na' ? ' Esta obra es de beat propio: no hay registro que documentar.' : ' Faltan: ' + miss.map(function (m) { return m.label; }).join(' · '))); }
+  if (stage === 'lab' && st !== 'verificada') throw new Error('LAB bloqueado: el instrumental de terceros exige autorización documentada con evidencia verificable antes del release (regla --auth-documented).');
+  return stage;
+}
+var PAL = { rap: ['#ffb02e', '#ff7a1f', '#ff5449', '#f5edda'], 'boom-bap': ['#ffb02e', '#b9ad92', '#ff7a1f', '#8ff05a'], trap: ['#ff4f9e', '#ffb02e', '#3fc6ff', '#f5edda'], phonk: ['#ff4f9e', '#ff5449', '#ffb02e', '#f5edda'], ambient: ['#3fc6ff', '#8ff05a', '#6fb7ff', '#f5edda'], cinematic: ['#3fc6ff', '#ffb02e', '#ff4f9e', '#f5edda'] };
+function paint(seed, profile, size, label, sub, chaotic) {
+  if (typeof document === 'undefined') return null;
+  try {
+    var cv = document.createElement('canvas'); cv.width = size; cv.height = size;
+    var cx = cv.getContext('2d'); if (!cx) return null;
+    var rnd = mulberry32(seedInt(seed)), pal = PAL[profile] || PAL.rap;
+    cx.fillStyle = '#120e08'; cx.fillRect(0, 0, size, size);
+    var grid = 16, cell = size / grid, x, y;
+    for (y = 0; y < grid; y++) for (x = 0; x < (chaotic ? grid : grid / 2); x++) {
+      if (rnd() < (chaotic ? 0.34 : 0.42)) {
+        cx.fillStyle = pal[Math.floor(rnd() * pal.length)]; cx.globalAlpha = 0.25 + rnd() * 0.75;
+        cx.fillRect(x * cell + 2, y * cell + 2, cell - 4, cell - 4);
+        if (!chaotic) cx.fillRect((grid - 1 - x) * cell + 2, y * cell + 2, cell - 4, cell - 4);
+      }
+    }
+    cx.globalAlpha = 1;
+    for (y = 0; y < size; y += 8) { cx.fillStyle = 'rgba(0,0,0,0.16)'; cx.fillRect(0, y, size, 2); }
+    var band = Math.round(size * 0.19);
+    cx.fillStyle = 'rgba(18,14,8,0.92)'; cx.fillRect(0, size - band, size, band);
+    cx.strokeStyle = pal[0]; cx.lineWidth = Math.max(2, size / 128); cx.strokeRect(4, 4, size - 8, size - 8);
+    cx.fillStyle = '#f5edda'; cx.font = '600 ' + Math.round(size / 20) + 'px "IBM Plex Mono", monospace'; cx.fillText(label, size * 0.05, size - band * 0.55);
+    cx.fillStyle = pal[0]; cx.font = '600 ' + Math.round(size / 24) + 'px "IBM Plex Mono", monospace'; cx.fillText(sub, size * 0.05, size - band * 0.18);
+    return cv.toDataURL('image/png');
+  } catch (e) { return null; }
+}
+var coverCache = {};
+// El lienzo no incluye rel.id: bytes idénticos antes/después de asignar REL-NNN.
+export function coverUrl(w, rel) { var k = rel.coverSeed; if (!coverCache[k]) coverCache[k] = paint(rel.coverSeed, rel.profile, 512, w.id, rel.version + ' · ' + String(rel.profile).toUpperCase(), false); return coverCache[k]; }
+export function frameUrl(w, rel, i) { return paint(rel.coverSeed + '|frame' + i, rel.profile, 256, 'FRAME ' + String(i + 1).padStart(2, '0'), rel.version, true); }
+export function qrText(w, rel) { return 'DZR|' + w.id + '|' + rel.version + '|' + (rel.id || 'TMP') + '|SHA256:' + String(rel.hashes.archivo || '').slice(0, 16); }
+export function qrSvg(text) { try { var q = globalThis.qrcode; if (typeof q !== 'function') return null; var o = q(0, 'M'); o.addData(text); o.make(); return o.createSvgTag({ cellSize: 2, margin: 0, scalable: true }); } catch (e) { return null; } }
+function dbytes(u) { var b = atob(u.slice(u.indexOf(',') + 1)), o = new Uint8Array(b.length); for (var i = 0; i < b.length; i++) o[i] = b.charCodeAt(i); return o; }
+async function pcmFromFile(file) {
+  try {
+    var AC = globalThis.AudioContext || globalThis.webkitAudioContext; if (!AC) return null;
+    var ctx = new AC(), ab = await file.arrayBuffer(), audio = await ctx.decodeAudioData(ab.slice(0));
+    var n = audio.length, mix = new Float32Array(n), c;
+    for (c = 0; c < audio.numberOfChannels; c++) { var ch = audio.getChannelData(c); for (var i = 0; i < n; i++) mix[i] += ch[i] / audio.numberOfChannels; }
+    if (ctx.close) ctx.close();
+    return { pcm: mix, sr: audio.sampleRate };
+  } catch (e) { return null; }
+}
+export async function generateRelease(w, ver, opts) {
+  var log = opts.onLog || function () {};
+  var stage = gateRelease(w, ver, !!opts.authFlag);
+  var profile = String(opts.profile || w.profile).toLowerCase(); if (PROFILES.indexOf(profile) < 0) profile = w.profile;
+  var master = String(opts.master || defaultMasterName(w, ver.tag)).trim();
+  var key = w.id + '|' + ver.tag + '|' + master, stamps = nowStamps();
+  var hashes = { archivo: null, audio: null, video: null, frames: null, portada: null, manifiesto: null }, origins = {};
+  var fileSize = null, synthetic = false;
+  log('Sellando master…');
+  if (opts.file) {
+    var ab = await opts.file.arrayBuffer(); fileSize = opts.file.size;
+    hashes.archivo = await sha256(ab); origins.archivo = 'real-archivo';
+    log('Decodificando PCM real…');
+    var dec = await pcmFromFile(opts.file);
+    if (dec) { hashes.audio = await pcmHash(dec.pcm, dec.sr); origins.audio = 'pcm-real'; } else { hashes.audio = null; origins.audio = 'no-decodificable'; }
+  } else {
+    synthetic = true;
+    var spec = synthSpec(profile, key), pcm = synthPCM(spec), wav = wavEncode(pcm, spec.sampleRate);
+    fileSize = wav.byteLength;
+    hashes.archivo = await sha256(wav); origins.archivo = 'real-sintetico';
+    hashes.audio = await pcmHash(pcm, spec.sampleRate); origins.audio = 'pcm-sintetico';
+  }
+  var rel = { id: opts.reserveId || null, version: ver.tag, stage: stage, profile: profile, master: master, salida: opts.salida || 'salida/', created: stamps.utc, timestamps: stamps, coverSeed: key, fileSize: fileSize, engine: 'navegador', synthetic: synthetic, hashes: hashes, origins: origins, frames: null, title: opts.title || null, artist: opts.artist || null };
+  log('Generando portada Pixel Lab…');
+  var cu = coverUrl(w, rel);
+  if (!cu) throw new Error('La portada requiere canvas 2D; no se generan hashes simulados.');
+  hashes.portada = await sha256(dbytes(cu)); origins.portada = 'png-generado';
+  log('Renderizando 8 fotogramas stop-motion…');
+  var fh = [];
+  for (var i = 0; i < 8; i++) { var fu = frameUrl(w, rel, i); if (!fu) throw new Error('Fotogramas requieren canvas 2D.'); fh.push(await sha256(dbytes(fu))); }
+  rel.frames = { n: 8, hashes: fh };
+  hashes.frames = await sha256(fh.join('')); origins.frames = 'png-generados';
+  hashes.video = await sha256(canonical({ fps: 12, codec: 'stop-motion/png', frames: fh })); origins.video = 'inventario-fotogramas';
+  log('Escribiendo MANIFEST canónico…');
+  hashes.manifiesto = await sha256(canonical(manifestDoc(w, rel))); origins.manifiesto = 'canonico';
+  return rel;
+}
+export function manifestDoc(w, rel) {
+  return { tipo: 'MANIFEST', schema: 'dzr-manifest-release/2', obra: { id: w.id, titulo: w.title, artista: w.artist }, version: rel.version, release: rel.id || '(pendiente)', etapa: rel.stage, timestamps: rel.timestamps,
+    inventario: [
+      { archivo: rel.master, tipo: 'Archivo', sha256: rel.hashes.archivo, origen: rel.origins.archivo },
+      { archivo: 'audio PCM decodificado', tipo: 'Audio PCM', sha256: rel.hashes.audio, origen: rel.origins.audio },
+      { archivo: 'flujo_video (inventario)', tipo: 'Flujo de video', sha256: rel.hashes.video, origen: rel.origins.video },
+      { archivo: 'frames/ (8 PNG)', tipo: 'Fotogramas', sha256: rel.hashes.frames, origen: rel.origins.frames },
+      { archivo: 'portada.png', tipo: 'Portada', sha256: rel.hashes.portada, origen: rel.origins.portada }
+    ],
+    relaciones: { obra: w.id, version: rel.version, release: rel.id || '(pendiente)', pipeline: pipeDone(w) + '/6', autorizacion: authStatus(w) } };
+}
+export function hashesText(w, rel) {
+  var L = ['# HASHES.txt · ' + rel.id + ' · ' + w.id + ' / ' + rel.version, '# SHA-256 real · ' + (rel.stage === 'lab' ? 'LABORATORIO (no monetizable)' : 'CANAL OFICIAL'), '# utc: ' + rel.timestamps.utc + ' · local: ' + rel.timestamps.local + ' (' + rel.timestamps.tz + ')', ''];
+  [['archivo', rel.master], ['audio', 'audio PCM'], ['video', 'flujo_video (inventario)'], ['frames', 'frames/ (8 PNG)'], ['portada', 'portada.png'], ['manifiesto', 'MANIFEST.json']].forEach(function (r) { L.push((rel.hashes[r[0]] || '—') + '  ' + r[1] + '  [' + rel.origins[r[0]] + ']'); });
+  return L.join('\n');
+}
+export function releaseJsonText(w, rel) {
+  return JSON.stringify({ schema: 'dzr-release/2', release: rel.id, obra: { id: w.id, titulo: w.title, artista: w.artist, perfil: rel.profile }, version: rel.version, etapa: rel.stage, master: rel.master, salida: rel.salida, tamano_bytes: rel.fileSize, motor: rel.engine, sintetico: rel.synthetic, timestamps: rel.timestamps, hashes: rel.hashes, origenes: rel.origins, fotogramas: rel.frames,
+    monetizacion: rel.stage === 'lab' ? { monetizacion: false, content_id: false, distribucion_plataformas: false } : { monetizacion: 'sujeta a derechos y licencias documentados' },
+    autorizacion: { estado: authStatus(w), productor: w.auth.productor || null, url: w.auth.url || null, fecha: w.auth.fecha || null, vigencia: w.auth.vigencia, usos: w.auth.usos || null, restricciones: w.auth.restricciones || null, atribucion: w.auth.atribucion || null, evidencia: w.auth.evidencia ? w.auth.evidencia.name : (w.auth.evidenciaRef || null) },
+    artefactos: ['release.json', 'HASHES.txt', 'MANIFEST.json', 'LICENSE', 'evidencia.json', 'portada.png', 'frames/*.png', 'ficha.html'] }, null, 2);
+}
+export function evidenciaText(w) { return JSON.stringify({ tipo: 'EVIDENCIA DE PRODUCCIÓN', schema: 'dzr-evidencia/2', timestamps: nowStamps(), obra: w.id, titulo: w.title, artista: w.artist, versiones: w.versions, pipeline: w.pipeline, auditoria: w.audit, autorizacion: w.auth, releases: w.releases.map(function (r) { return r.id; }) }, null, 2); }
+export function fichaHtml(w, rel) {
+  var cover = coverUrl(w, rel), qr = qrSvg(qrText(w, rel));
+  var rows = [['Archivo', rel.hashes.archivo, rel.origins.archivo], ['Audio PCM', rel.hashes.audio, rel.origins.audio], ['Flujo de video', rel.hashes.video, rel.origins.video], ['Fotogramas', rel.hashes.frames, rel.origins.frames], ['Portada', rel.hashes.portada, rel.origins.portada], ['Manifiesto', rel.hashes.manifiesto, rel.origins.manifiesto]];
+  return '<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><title>Ficha · ' + esc(rel.id) + '</title><style>body{background:#0e0b07;color:#f5edda;font:14px/1.6 system-ui;max-width:760px;margin:30px auto;padding:0 20px}h2{font-size:13px;text-transform:uppercase;color:#ffb02e;margin:22px 0 8px}.meta{color:#b9ad92;font-size:13px}.top{display:flex;gap:20px;flex-wrap:wrap}img.cover{width:200px;height:200px;border-radius:12px;image-rendering:pixelated}.qr{background:#f5edda;padding:8px;border-radius:10px;width:140px;height:140px}.qr svg{width:100%;height:100%}table{border-collapse:collapse;width:100%;font:11px/1.6 ui-monospace,monospace}td,th{border-bottom:1px solid #332b1d;padding:7px 9px;text-align:left;word-break:break-all}th{color:#9c9179}.note{border:1px solid #ff4f9e66;border-radius:10px;padding:12px;font-size:12px;color:#b9ad92;margin-top:20px}.btn{margin-top:18px;background:#ffb02e;color:#241300;font-weight:700;border:none;border-radius:9px;padding:10px 18px;cursor:pointer}@media print{.btn{display:none}body{background:#fff;color:#111}}</style></head><body><h1>' + esc(w.title) + '</h1><div class="meta">' + esc(w.id) + ' / ' + esc(rel.version) + ' · ' + esc(rel.id) + ' · ' + esc(w.artist) + ' · ' + esc(rel.profile) + ' · ' + esc(rel.stage === 'lab' ? 'LABORATORIO (no monetizable)' : 'CANAL OFICIAL') + '</div><div class="top">' + (cover ? '<img class="cover" src="' + cover + '" alt="Portada">' : '') + (qr ? '<div class="qr">' + qr + '</div>' : '') + '<div class="meta" style="flex:1;min-width:200px">Master: <b>' + esc(rel.master) + '</b>' + (rel.fileSize ? ' · ' + fmtSize(rel.fileSize) : '') + '<br>UTC: ' + esc(rel.timestamps.utc) + '<br>Local: ' + esc(rel.timestamps.local) + ' (' + esc(rel.timestamps.tz) + ')<br>Motor: ' + esc(rel.engine) + (rel.synthetic ? ' · máster sintético de referencia' : '') + '<br>Autorización: <b>' + esc(authStatus(w)) + '</b> · Pipeline ' + pipeDone(w) + '/6</div></div><h2>Hashes SHA-256 reales</h2><table><tr><th>Tipo</th><th>Hash</th><th>Origen</th></tr>' + rows.map(function (r) { return '<tr><td>' + r[0] + '</td><td>' + (r[1] || '—') + '</td><td>' + r[2] + '</td></tr>'; }).join('') + '</table><div class="note"><b>Nota legal.</b> La licencia Apache no concede derechos sobre las marcas DAZRLABS© o DZR. LAB no monetiza; OFF sujeto a derechos y licencias documentados.</div><button class="btn" onclick="window.print()">Imprimir / Guardar PDF</button></body></html>';
+}
+export function bundleText(w, rel) {
+  return JSON.stringify({ paquete: rel.id, obra: w.id, version: rel.version, timestamps: rel.timestamps, archivos: { 'release.json': releaseJsonText(w, rel), 'HASHES.txt': hashesText(w, rel), 'MANIFEST.json': JSON.stringify(manifestDoc(w, rel), null, 2), 'LICENSE': LICENSE_TXT, 'evidencia.json': evidenciaText(w), 'ficha.html': fichaHtml(w, rel), 'portada.png (dataURL)': coverUrl(w, rel) }, fotogramas: rel.frames }, null, 2);
+}
+EOF_PIPE
+
+cat > src/core/cli.js <<'EOF_CLI'
+// src/core/cli.js · parseCommand puro + execute con contexto inyectable (testeable).
+import { tokenize, parseArgs, HELP, trunc, fmtDate, pipeDone, authStatus, authMissing, PIPE, AUDIT, workMarkdown } from './pure.js';
+import { gateRelease } from './pipeline.js';
+export function parseCommand(line) {
+  var t = tokenize(line);
+  if (t[0] === 'python3' && t[1] === 'bin/dzr') t = t.slice(2);
+  if (t[0] === 'dzr' || t[0] === 'bin/dzr') t = t.slice(1);
+  if (!t.length) return null;
+  var a = parseArgs(t.slice(1));
+  return { cmd: t[0].toLowerCase(), pos: a.pos, flags: a.flags };
+}
+function find(s, id) { for (var i = 0; i < s.obras.length; i++) if (s.obras[i].id === id) return s.obras[i]; return null; }
+export async function execute(ctx, line) {
+  var p = parseCommand(line);
+  if (!p) return;
+  var s = ctx.getState(), w, id, r;
+  try {
+    switch (p.cmd) {
+      case 'help': ctx.pre(HELP); return;
+      case 'clear': ctx.clear(); return;
+      case 'init':
+        if (s.obras.length && !p.flags.force) { ctx.log('warn', 'El registro no está vacío (' + s.obras.length + ' obras). Usa init --force.'); return; }
+        ctx.dispatch({ type: 'init' }); ctx.log('ok', 'Registro inicializado · DZR-OBR-001 / REL-001 disponibles'); return;
+      case 'add-work':
+        r = ctx.dispatch({ type: 'add-work', title: p.flags.title, artist: p.flags.artist, profile: p.flags.profile });
+        ctx.log('ok', 'Obra registrada: ' + r.id + ' — ' + r.title + ' · perfil ' + r.profile); return;
+      case 'add-version':
+        id = (p.pos[0] || '').toUpperCase();
+        r = ctx.dispatch({ type: 'add-version', id: id, kind: p.flags.type || p.flags.stage });
+        ctx.log('ok', 'Versión añadida: ' + id + ' → ' + r.tag + ' · beat ' + r.beat);
+        if (r.type === 'LAB' && authStatus(find(ctx.getState(), id)) !== 'verificada') ctx.log('warn', 'LAB creada · release bloqueado hasta verificar evidencia de autorización');
+        return;
+      case 'auth':
+        id = (p.pos[0] || '').toUpperCase(); w = find(s, id);
+        if (!w) throw new Error('Obra no encontrada: ' + (id || '(sin ID)'));
+        if (p.flags.documented) { ctx.dispatch({ type: 'auth-doc', id: id, flag: true }); ctx.log('ok', '--auth-documented ACTIVADO · evidencia verificable · ' + id); return; }
+        if (p.flags.revoke) { ctx.dispatch({ type: 'auth-doc', id: id, flag: false }); ctx.log('warn', 'Documentación revocada · ' + id); return; }
+        var miss = authMissing(w.auth);
+        ctx.log(authStatus(w) === 'verificada' ? 'ok' : 'warn', 'Estado: ' + authStatus(w).toUpperCase() + (miss.length ? ' · faltan ' + miss.length : ' · completo'));
+        ctx.pre(JSON.stringify(w.auth, null, 2), true);
+        if (miss.length) ctx.log('info', 'Faltan: ' + miss.map(function (m) { return m.label; }).join(' · '));
+        return;
+      case 'pipeline':
+        id = (p.pos[0] || '').toUpperCase(); w = find(s, id);
+        if (!w) throw new Error('Obra no encontrada: ' + (id || '(sin ID)'));
+        if (p.flags.advance) { r = ctx.dispatch({ type: 'pipe-advance', id: id }); ctx.log('ok', 'Etapa completada: ' + r.n + ' · ' + pipeDone(find(ctx.getState(), id)) + '/6'); return; }
+        if (p.flags.reset) { ctx.dispatch({ type: 'pipe-reset', id: id }); ctx.log('warn', 'Pipeline reiniciado · ' + id); return; }
+        ctx.pre(w.pipeline.map(function (x, i) { return (x.done ? '[x] ' : '[ ] ') + PIPE[i].n + (x.at ? ' · ' + fmtDate(x.at) : ''); }).join('\n'));
+        return;
+      case 'audit':
+        id = (p.pos[0] || '').toUpperCase(); w = find(s, id);
+        if (!w) throw new Error('Obra no encontrada: ' + (id || '(sin ID)'));
+        if (p.flags.set) {
+          String(p.flags.set).split(',').forEach(function (pair) {
+            var kv = pair.split(':');
+            if (kv.length !== 2) throw new Error('Formato: --set eq:ok,lim:revision');
+            ctx.dispatch({ type: 'audit-set', id: id, k: kv[0].trim(), v: kv[1].trim() });
+          });
+          ctx.log('ok', 'Auditoría actualizada: ' + id);
+        }
+        ctx.pre(AUDIT.map(function (m) { return m.n.padEnd(24) + find(ctx.getState(), id).audit[m.k]; }).join('\n'));
+        return;
+      case 'list': {
+        var arr = s.obras.slice();
+        if (p.flags.stage === 'lab') arr = arr.filter(function (x) { return x.versions.some(function (v) { return v.type === 'LAB'; }); });
+        else if (p.flags.stage === 'off') arr = arr.filter(function (x) { return x.versions.some(function (v) { return v.type === 'OFF'; }); });
+        else if (p.flags.stage === 'rel') arr = arr.filter(function (x) { return x.releases.length > 0; });
+        else if (p.flags.stage) throw new Error('Filtro desconocido: ' + p.flags.stage);
+        if (p.flags.auth) arr = arr.filter(function (x) { var st = authStatus(x); return p.flags.auth === 'pendiente' ? (st === 'sin' || st === 'incompleta') : st === p.flags.auth; });
+        if (!arr.length) { ctx.log('info', '(sin obras que mostrar)'); return; }
+        var head = 'ID'.padEnd(13) + 'TÍTULO'.padEnd(30) + 'VERSIONES'.padEnd(26) + 'PIPE'.padEnd(6) + 'RELS'.padEnd(6) + 'AUTH';
+        ctx.pre(head + '\n' + '─'.repeat(96) + '\n' + arr.map(function (x) {
+          return x.id.padEnd(13) + trunc(x.title, 28).padEnd(30) + trunc(x.versions.map(function (v) { return v.tag; }).join(',') || '—', 24).padEnd(26) + (pipeDone(x) + '/6').padEnd(6) + String(x.releases.length).padEnd(6) + authStatus(x).toUpperCase();
+        }).join('\n'));
+        ctx.log('info', arr.length + ' obra(s)'); return;
+      }
+      case 'show':
+        w = find(s, (p.pos[0] || '').toUpperCase());
+        if (!w) throw new Error('Uso: show DZR-OBR-NNN');
+        ctx.pre(JSON.stringify(w, null, 2), true); return;
+      case 'describe':
+        w = find(s, (p.pos[0] || '').toUpperCase());
+        if (!w) throw new Error('Uso: describe DZR-OBR-NNN');
+        var md = workMarkdown(w); ctx.pre(md);
+        if (p.flags.save) { ctx.download(w.id + '_ficha.md', md, 'text/markdown;charset=utf-8'); ctx.log('ok', 'Ficha descargada'); }
+        return;
+      case 'release': {
+        id = String(p.flags['work-id'] || '').toUpperCase(); w = find(s, id);
+        if (!w) throw new Error('Uso: release PIEZA.wav salida/ --work-id DZR-OBR-NNN --version-label TAG [--engine nav|local]');
+        var tag = p.flags['version-label'];
+        if (!tag) throw new Error('Falta --version-label');
+        var ver = null; w.versions.forEach(function (v) { if (v.tag === tag) ver = v; });
+        if (!ver) throw new Error('Versión no encontrada en ' + id + ': ' + tag);
+        var stageFlag = p.flags.stage ? String(p.flags.stage).toLowerCase() : null;
+        var stage = gateRelease(w, ver, !!p.flags['auth-documented']);
+        if (stageFlag && stageFlag !== stage) throw new Error('--stage ' + stageFlag + ' no coincide con ' + tag + ' (real: ' + stage + ')');
+        var master = p.pos[0] || (w.id + '_' + tag + '_master').toLowerCase().split('-').join('_') + '.wav';
+        var salida = p.pos[1] || 'salida/';
+        var engine = String(p.flags.engine || 'nav').toLowerCase();
+        if (engine === 'local') {
+          var job = await ctx.submitLocal({ workId: id, version: tag, profile: p.flags.profile || w.profile, stage: stage, master: master, salida: salida });
+          ctx.log('ok', 'Trabajo en cola: ' + job.id + ' · motor local FFmpeg · sigue con: job ' + job.id);
+          return;
+        }
+        r = await ctx.generate(w, ver, { master: master, salida: salida, profile: p.flags.profile || w.profile, title: p.flags.title, artist: p.flags.artist, onLog: function (m) { ctx.log('info', '  · ' + m); } });
+        ctx.log('ok', 'Lanzamiento generado: ' + r.id + ' · ' + id + ' / ' + tag + ' · SHA-256 real');
+        ctx.pre(['archivo', 'audio', 'video', 'frames', 'portada', 'manifiesto'].map(function (k) { return k.padEnd(11) + (r.hashes[k] || '—') + '  [' + r.origins[k] + ']'; }).join('\n'));
+        ctx.log('info', 'Artefactos: release.json · HASHES.txt · MANIFEST.json · LICENSE · evidencia.json · portada.png · frames/*.png · ficha.html');
+        if (p.flags.save) ctx.download('PAQUETE_' + r.id + '.json', ctx.bundle(w, r));
+        return;
+      }
+      case 'backend': {
+        var h = await ctx.backendHealth();
+        if (!h) { ctx.log('warn', 'Servicio local no disponible. Arranca: npm run server · conecta URL+token en el panel Backend.'); return; }
+        ctx.log('ok', 'Backend OK · FFmpeg: ' + (h.ffmpeg ? h.version : 'NO instalado') + ' · cola: ' + h.queue);
+        return;
+      }
+      case 'job': {
+        var j = await ctx.jobGet((p.pos[0] || '').trim());
+        if (!j) throw new Error('Uso: job ID (o trabajo inexistente)');
+        ctx.pre(JSON.stringify(j, null, 2), true); return;
+      }
+      case 'export': {
+        var ex = await ctx.exportSigned();
+        ctx.log('ok', 'Export firmado · huella de clave: ' + ex.fingerprint + ' · obras: ' + ex.total);
+        if (p.flags.save) ctx.download('dzr_export_firmado.json', ex.pkgText);
+        else ctx.log('info', 'Añade --save para descargar el paquete');
+        return;
+      }
+      default: throw new Error('Comando desconocido: ' + p.cmd + ' · escribe help');
+    }
+  } catch (err) { ctx.log('err', '✗ ' + (err && err.message ? err.message : String(err))); }
+}
+EOF_CLI
+
+cat > src/core/backend.js <<'EOF_BACKEND'
+// src/core/backend.js · Cliente del servicio local bin/dzr (cola de trabajos).
+import { kvGet, kvSet } from './db.js';
+var DEFAULT = { url: 'http://127.0.0.1:8787', token: '' };
+export async function loadCfg() { var c = await kvGet('backend'); return c && c.url ? c : Object.assign({}, DEFAULT); }
+export async function saveCfg(cfg) { await kvSet('backend', cfg); return cfg; }
+function headers(cfg, extra) { return Object.assign({ 'Authorization': 'Bearer ' + (cfg.token || '') }, extra || {}); }
+async function req(cfg, path, opts, timeoutMs) {
+  var ctl = new AbortController(), t = setTimeout(function () { ctl.abort(); }, timeoutMs || 8000);
+  try {
+    var r = await fetch(cfg.url.replace(/\/$/, '') + path, Object.assign({ signal: ctl.signal }, opts || {}));
+    var j = await r.json().catch(function () { return null; });
+    if (!r.ok) throw new Error((j && j.error) || ('HTTP ' + r.status));
+    return j;
+  } finally { clearTimeout(t); }
+}
+export async function health(cfg) { try { return await req(cfg, '/health', { headers: headers(cfg) }, 2500); } catch (e) { return null; } }
+export async function upload(cfg, file) { return req(cfg, '/upload', { method: 'POST', headers: headers(cfg, { 'Content-Type': 'application/octet-stream', 'X-Filename': file.name }), body: await file.arrayBuffer() }, 120000); }
+export async function submit(cfg, job) { return req(cfg, '/jobs', { method: 'POST', headers: headers(cfg, { 'Content-Type': 'application/json' }), body: JSON.stringify(job) }, 15000); }
+export async function get(cfg, id) { return req(cfg, '/jobs/' + encodeURIComponent(id), { headers: headers(cfg) }, 8000); }
+export async function poll(cfg, id, onUpdate, timeoutMs) {
+  var t0 = Date.now();
+  for (;;) {
+    var j = await get(cfg, id);
+    if (onUpdate) onUpdate(j);
+    if (j.status === 'done' || j.status === 'error') return j;
+    if (Date.now() - t0 > (timeoutMs || 240000)) throw new Error('Tiempo de espera agotado para el trabajo ' + id);
+    await new Promise(function (r) { setTimeout(r, 1200); });
+  }
+}
+export function fileUrl(cfg, id, name) { return cfg.url.replace(/\/$/, '') + '/jobs/' + encodeURIComponent(id) + '/file?name=' + encodeURIComponent(name) + '&token=' + encodeURIComponent(cfg.token || ''); }
+EOF_BACKEND
+
+cat > src/main.js <<'EOF_MAIN'
+// src/main.js · Arranque: store + IndexedDB + UI + PWA.
+import './styles.css';
+import { seedState } from './core/pure.js';
+import { createStore } from './core/state.js';
+import * as db from './core/db.js';
+import * as backend from './core/backend.js';
+import * as pipeline from './core/pipeline.js';
+import * as sync from './core/sync.js';
+import * as crypto from './core/crypto.js';
+import { mountUI } from './ui.js';
+async function boot() {
+  var loaded = await db.loadRegistry();
+  var store = createStore({ initial: loaded || seedState(), persist: db.saveRegistry });
+  var ui = mountUI({ store: store, db: db, backend: backend, pipeline: pipeline, sync: sync, crypto: crypto });
+  await ui.init();
+  window.addEventListener('beforeunload', function () { db.flushRegistry(); });
+  var net = document.getElementById('netStatus');
+  function netState() { var on = navigator.onLine; net.classList.toggle('off', !on); net.innerHTML = '<span class="live-dot"></span>' + (on ? 'EN LÍNEA' : 'OFFLINE · PWA'); }
+  window.addEventListener('online', netState);
+  window.addEventListener('offline', netState);
+  netState();
+  if (import.meta.env.PROD && 'serviceWorker' in navigator) {
+    navigator.serviceWorker.register('./sw.js').then(function () { console.info('[DZR] Service worker activo: shell + fuentes + QR offline.'); })
+      .catch(function (e) { console.warn('[DZR] SW no registrado:', e.message); });
+  }
+}
+boot().catch(function (e) {
+  console.error('[DZR] arranque fallido:', e);
+  var t = document.getElementById('toasts');
+  if (t) t.innerHTML = '<div class="toast err"><span>' + String(e.message || e) + '</span></div>';
+});
+EOF_MAIN
+
+echo "[dzr] núcleo escrito (pure/audio/crypto/state/db/sync/pipeline/cli/backend/main)"
