@@ -1,0 +1,27 @@
+┌──────────────────────────────────────────────────────────────────┐
+│  APK · com.dazrlabs.dzr                                         │
+│                                                                  │
+│  ┌────────────────────────────────────────────────────────────┐  │
+│  │  MainActivity.kt (Kotlin)                                  │  │
+│  │  ├── inicia Python (Chaquopy)                              │  │
+│  │  ├── arranca dazr_server.py en 127.0.0.1:PORT efímero      │  │
+│  │  └── WebView → loadUrl("http://127.0.0.1:PORT/")           │  │
+│  └──────────────────────────────┬─────────────────────────────┘  │
+│                                 │ HTTP local                     │
+│  ┌──────────────────────────────▼─────────────────────────────┐  │
+│  │  dazr_server.py  (Flask + Chaquopy)                        │  │
+│  │  ├── /                → assets/panel/index.html            │  │
+│  │  ├── /panel/*         → estáticos del panel                │  │
+│  │  ├── /api/cli         → dazr_unified.dispatch()            │  │
+│  │  ├── /api/registry    → GET/PUT data/registry.json         │  │
+│  │  ├── /api/bridge/csv  → canal_consolidado.csv → obras.json │  │
+│  │  ├── /api/sprite      → dazr_sprite.py → GIF               │  │
+│  │  ├── /api/oracle      → dazr_oracle_pipeline.py → JSONL    │  │
+│  │  └── /api/train       → 501 (desktop-only)                 │  │
+│  └──────────────────────────────┬─────────────────────────────┘  │
+│                                 │                                │
+│  ┌──────────────────────────────▼─────────────────────────────┐  │
+│  │  Almacenamiento: context.filesDir (privado, no requiere    │  │
+│  │  permisos):  data/registry.json · out/ · vendor/           │  │
+│  └────────────────────────────────────────────────────────────┘  │
+└──────────────────────────────────────────────────────────────────┘
