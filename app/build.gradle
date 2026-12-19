@@ -1,0 +1,66 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+    id 'com.chaquo.python'
+}
+
+android {
+    namespace 'com.dazrlabs.dzr'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.dazrlabs.dzr"
+        minSdk 24
+        targetSdk 34
+        versionCode 1
+        versionName "2.0.0"
+
+        ndk { abiFilters "arm64-v8a" }   // reduce ~50 % el APK; quitar si se requiere armeabi-v7a
+
+        python {
+            version "3.11"
+            pip {
+                install "flask==3.0.3"
+                install "pillow==10.4.0"
+                install "numpy==1.26.4"
+                // análisis CSV / JSON estándar → stdlib, sin dependencias extra
+            }
+        }
+    }
+
+    signingConfigs {
+        release {
+            storeFile file("../dzr-release.jks")
+            storePassword System.getenv("KEYSTORE_PASS") ?: "changeme"
+            keyAlias "dzr"
+            keyPassword System.getenv("KEY_PASS") ?: "changeme"
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled true
+            shrinkResources true
+            signingConfig signingConfigs.release
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = '17' }
+
+    packagingOptions {
+        excludes += ['META-INF/*.kotlin_module', 'META-INF/DEPENDENCIES']
+    }
+}
+
+dependencies {
+    implementation 'androidx.appcompat:appcompat:1.7.0'
+    implementation 'androidx.webkit:webkit:1.12.1'
+    implementation 'androidx.core:core-ktx:1.13.1'
+    // Opcional FFmpeg:
+    // implementation 'com.arthenica:ffmpeg-kit-full:6.0-2.LTS'
+}
