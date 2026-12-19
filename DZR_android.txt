@@ -1,0 +1,44 @@
+dzr-android/
+├── settings.gradle
+├── build.gradle
+├── gradle.properties
+├── gradlew · gradlew.bat
+├── gradle/wrapper/
+│   ├── gradle-wrapper.jar
+│   └── gradle-wrapper.properties
+├── build.sh                       ← prepara assets y compila
+├── scripts/
+│   ├── prepare_assets.sh          ← corre vendor.mjs + gen-icons.mjs + copia panel
+│   └── sign.sh                    ← firma APK
+├── .github/workflows/build.yml    ← CI/CD
+├── app/
+│   ├── build.gradle
+│   ├── proguard-rules.pro
+│   └── src/main/
+│       ├── AndroidManifest.xml
+│       ├── res/
+│       │   ├── mipmap-hdpi/ic_launcher.png
+│       │   ├── mipmap-xhdpi/ic_launcher.png
+│       │   ├── mipmap-xxhdpi/ic_launcher.png
+│       │   ├── mipmap-xxxhdpi/ic_launcher.png
+│       │   ├── values/strings.xml
+│       │   ├── values/themes.xml
+│       │   └── xml/network_security_config.xml
+│       ├── java/com/dazrlabs/dzr/
+│       │   └── MainActivity.kt
+│       ├── assets/
+│       │   ├── panel/             ← HTML/CSS/JS del artefacto 1
+│       │   │   ├── index.html
+│       │   │   ├── styles.css
+│       │   │   ├── app.js
+│       │   │   └── bridge.js
+│       │   ├── vendor/            ← salida de vendor.mjs
+│       │   │   ├── fonts/*.woff2
+│       │   │   ├── fonts.css
+│       │   │   └── qrcode.min.js
+│       │   └── icons/             ← salida de gen-icons.mjs
+│       └── python/                ← Chaquopy bundlea aquí
+│           ├── dazr_server.py
+│           ├── dazr_unified.py
+│           ├── dazr_oracle_pipeline.py
+│           └── dazr_sprite.py
