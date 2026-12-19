@@ -1,0 +1,19 @@
+# 1) Instalar SDK/NDK y Java 17
+# 2) Crear keystore (una sola vez, guardar en lugar seguro)
+keytool -genkeypair -v -keystore dzr-release.jks \
+        -keyalg RSA -keysize 2048 -validity 10000 -alias dzr
+
+# 3) Preparar assets (requiere red para vendor.mjs)
+./scripts/prepare_assets.sh
+
+# 4) Compilar
+export KEYSTORE_PASS='…'
+export KEY_PASS='…'
+./gradlew assembleRelease
+
+# 5) Instalar en dispositivo conectado
+adb install -r app/build/outputs/apk/release/app-release.apk
+
+# 6) (Opcional) split por ABI para reducir ~50% tamaño
+./gradlew bundleRelease
+# → app/build/outputs/bundle/release/app-release.aab
